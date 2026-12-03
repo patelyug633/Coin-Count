@@ -4,6 +4,8 @@ Run this file directly to process the folders under ``../dataset/unprocessed``.
 Other code can import :class:`CoinDetector` and configure or extend its filters.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -44,6 +46,7 @@ class CoinDetector:
         input_dir: str | Path | None = None,
         crop_dir_name: str = "Labeled",
         annotation_dir_name: str = "origin",
+        histogram_dir_name: str = "diagnostics/area_histograms",
         pyramid_levels: int = 6,
         hough_dp: float = 1.2,
         hough_min_dist: int = 110,
@@ -54,12 +57,16 @@ class CoinDetector:
         circle_edge_tolerance: float = 3.5,
         circle_min_edge_support: float = 0.65,
         circle_radius_variation: int = 4,
+        small_area_outlier_z: float = 3.5,
+        small_area_min_ratio: float = 0.125,
+        near_box_distance_ratio: float = 0.35,
         filters: Iterable[DetectionFilter] | None = None,
     ) -> None:
         self.dataset_dir = Path(dataset_dir)
         self.input_dir = Path(input_dir) if input_dir is not None else self.dataset_dir / "unprocessed"
         self.crop_root = self.dataset_dir / crop_dir_name
         self.annotation_root = self.dataset_dir / annotation_dir_name
+        self.histogram_root = self.dataset_dir / histogram_dir_name
 
         self.pyramid_levels = max(1, int(pyramid_levels))
         self.hough_dp = hough_dp
@@ -71,10 +78,18 @@ class CoinDetector:
         self.circle_edge_tolerance = circle_edge_tolerance
         self.circle_min_edge_support = circle_min_edge_support
         self.circle_radius_variation = circle_radius_variation
+        self.small_area_outlier_z = max(0.0, float(small_area_outlier_z))
+        self.small_area_min_ratio = min(1.0, max(0.0, float(small_area_min_ratio)))
+        self.near_box_distance_ratio = max(0.0, float(near_box_distance_ratio))
+        self._active_source_path: Path | None = None
 
-        # The first filtering stage reproduces Segmentation_up.py's nested
-        # box suppression. Additional filters can be appended in order.
-        self.filters: list[DetectionFilter] = [self.filter_nested_boxes]
+        # Filters run in order: suppress nested boxes, remove extreme small
+        # area outliers, then resolve nearby detections by circle score.
+        self.filters: list[DetectionFilter] = [
+            self.filter_nested_boxes,
+            self.filter_small_area_outliers,
+            self.filter_nearby_boxes,
+        ]
         if filters:
             self.filters.extend(filters)
 
@@ -241,6 +256,157 @@ class CoinDetector:
             filtered = list(detection_filter(filtered))
         return filtered
 
+    def filter_small_area_outliers(
+        self, detections: Sequence[Detection]
+    ) -> list[Detection]:
+        """Save an area histogram and remove only extreme small outliers.
+
+        A box must be both a strong lower-tail outlier and smaller than
+        ``small_area_min_ratio`` of the median area. This avoids deleting an
+        entire legitimate group of smaller coins.
+        """
+        detections = list(detections)
+        positive = [detection for detection in detections if detection.area > 0]
+        if len(positive) < 5:
+            self._save_area_histogram(positive, None)
+            return detections
+
+        log_areas = np.log10([detection.area for detection in positive])
+        median_log_area = float(np.median(log_areas))
+        median_area = 10 ** median_log_area
+        mad = float(np.median(np.abs(log_areas - median_log_area)))
+        ratio_cutoff = median_area * self.small_area_min_ratio
+
+        if mad > 0:
+            robust_scale = 1.4826 * mad
+            outlier_cutoff_log = median_log_area - self.small_area_outlier_z * robust_scale
+            outliers = {
+                detection for detection in positive
+                if np.log10(detection.area) < outlier_cutoff_log
+                and detection.area < ratio_cutoff
+            }
+        else:
+            # If most boxes have identical areas, MAD is zero. Require a
+            # large ratio difference (8x by default) to flag any box.
+            outlier_cutoff_log = np.log10(ratio_cutoff) if ratio_cutoff > 0 else None
+            outliers = {
+                detection for detection in positive
+                if ratio_cutoff > 0 and detection.area < ratio_cutoff
+            }
+
+        self._save_area_histogram(positive, outlier_cutoff_log)
+        if not outliers:
+            return detections
+        return [detection for detection in detections if detection not in outliers]
+
+    def filter_nearby_boxes(
+        self, detections: Sequence[Detection]
+    ) -> list[Detection]:
+        """Suppress nearby duplicate detections, keeping the higher score.
+
+        Center distance is compared with the average box side length, so the
+        rule scales with the detected coin size. Ties favor the larger box.
+        """
+        ordered = sorted(
+            detections,
+            key=lambda detection: (detection.score, detection.area),
+            reverse=True,
+        )
+        kept: list[Detection] = []
+
+        for candidate in ordered:
+            x1, y1, x2, y2 = candidate.box
+            center_x = (x1 + x2) / 2
+            center_y = (y1 + y2) / 2
+            candidate_size = np.sqrt(candidate.area)
+            too_close = False
+
+            for accepted in kept:
+                ax1, ay1, ax2, ay2 = accepted.box
+                accepted_center_x = (ax1 + ax2) / 2
+                accepted_center_y = (ay1 + ay2) / 2
+                accepted_size = np.sqrt(accepted.area)
+                center_distance = np.hypot(
+                    center_x - accepted_center_x,
+                    center_y - accepted_center_y,
+                )
+                allowed_distance = self.near_box_distance_ratio * (
+                    candidate_size + accepted_size
+                ) / 2
+
+                if center_distance < allowed_distance:
+                    too_close = True
+                    break
+
+            if not too_close:
+                kept.append(candidate)
+
+        return kept
+
+    def _save_area_histogram(
+        self,
+        detections: Sequence[Detection],
+        outlier_cutoff_log: float | None,
+    ) -> None:
+        """Write a simple area histogram image using OpenCV only."""
+        if self._active_source_path is None:
+            return
+
+        source_path = self._active_source_path
+        output_dir = self.histogram_root / source_path.parent.name
+        output_dir.mkdir(parents=True, exist_ok=True)
+        canvas = np.full((560, 900, 3), 255, dtype=np.uint8)
+        left, top, right, bottom = 85, 75, 850, 470
+        cv2.putText(canvas, "Bounding-box area histogram", (left, 38),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (25, 25, 25), 2, cv2.LINE_AA)
+        cv2.line(canvas, (left, top), (left, bottom), (40, 40, 40), 2)
+        cv2.line(canvas, (left, bottom), (right, bottom), (40, 40, 40), 2)
+        cv2.putText(canvas, "Count", (18, top - 12), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, (40, 40, 40), 1, cv2.LINE_AA)
+        cv2.putText(canvas, "Box area (pixels, logarithmic scale)",
+                    (left + 145, 525), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, (40, 40, 40), 1, cv2.LINE_AA)
+
+        values = np.log10([d.area for d in detections if d.area > 0])
+        if values.size:
+            bins = min(20, max(5, int(np.ceil(np.sqrt(values.size)))) )
+            counts, edges = np.histogram(values, bins=bins)
+            max_count = max(1, int(counts.max()))
+            chart_width = right - left
+            chart_height = bottom - top
+            span = max(float(edges[-1] - edges[0]), 1e-9)
+            for index, count in enumerate(counts):
+                x_start = left + int((edges[index] - edges[0]) / span * chart_width)
+                x_end = left + int((edges[index + 1] - edges[0]) / span * chart_width)
+                y = bottom - int(count / max_count * (chart_height - 20))
+                color = (190, 200, 210)
+                if (
+                    outlier_cutoff_log is not None
+                    and edges[index + 1] <= outlier_cutoff_log
+                ):
+                    color = (80, 160, 220)
+                cv2.rectangle(canvas, (x_start + 1, y), (max(x_start + 2, x_end - 1), bottom - 1),
+                              color, -1)
+
+            for tick in np.linspace(edges[0], edges[-1], num=min(5, bins + 1)):
+                x = left + int((tick - edges[0]) / span * chart_width)
+                area_label = f"{10 ** tick:.0f}"
+                cv2.line(canvas, (x, bottom), (x, bottom + 5), (40, 40, 40), 1)
+                cv2.putText(canvas, area_label, (max(left, x - 20), bottom + 24),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.38, (40, 40, 40), 1, cv2.LINE_AA)
+
+            if outlier_cutoff_log is not None:
+                x = left + int((outlier_cutoff_log - edges[0]) / span * chart_width)
+                cv2.line(canvas, (x, top), (x, bottom), (0, 0, 180), 2)
+                cv2.putText(canvas, "small-outlier cutoff", (min(right - 160, x + 5), top + 20),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 180), 1, cv2.LINE_AA)
+        else:
+            cv2.putText(canvas, "No valid boxes", (left + 20, top + 40),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (80, 80, 80), 1, cv2.LINE_AA)
+
+        output_path = output_dir / f"{source_path.stem}_areas.png"
+        cv2.imwrite(str(output_path), canvas)
+
     def save_outputs(
         self,
         image: np.ndarray,
@@ -288,11 +454,26 @@ class CoinDetector:
             return max(0, start_index)
 
         print(f"Processing {image_path}")
+        self._active_source_path = image_path
         detections = self.detect(image)
         detections = self.apply_filters(detections)
         final_index = self.save_outputs(image, detections, image_path, start_index)
+        self._active_source_path = None
         print(f"Total detections: {final_index - max(0, start_index)}")
         return final_index
+
+    def process_folder(self, folder: str | Path, start_index: int = 0) -> int:
+        """Process all JPG/JPEG images directly inside one folder."""
+        folder = Path(folder)
+        if not folder.is_dir():
+            print(f"Not a folder: {folder}")
+            return max(0, start_index)
+
+        index = max(0, start_index)
+        for image_path in sorted(folder.iterdir()):
+            if image_path.is_file() and image_path.suffix.lower() in {".jpg", ".jpeg"}:
+                index = self.process_image(image_path, index)
+        return index
 
     def run(self) -> None:
         """Process supported image files under each input subfolder."""
@@ -300,13 +481,18 @@ class CoinDetector:
             print(f"Input directory does not exist: {self.input_dir}")
             return
 
+        # Support both a folder containing images and the original layout of
+        # an input root containing one subfolder per coin set.
+        direct_images = any(
+            item.is_file() and item.suffix.lower() in {".jpg", ".jpeg"}
+            for item in self.input_dir.iterdir()
+        )
+        if direct_images:
+            self.process_folder(self.input_dir)
+
         for folder in sorted(self.input_dir.iterdir()):
-            if not folder.is_dir():
-                continue
-            index = 0
-            for image_path in sorted(folder.iterdir()):
-                if image_path.is_file() and image_path.suffix.lower() in {".jpg", ".jpeg"}:
-                    index = self.process_image(image_path, index)
+            if folder.is_dir():
+                self.process_folder(folder)
 
 
 if __name__ == "__main__":
