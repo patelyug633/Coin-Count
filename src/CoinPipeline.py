@@ -35,6 +35,7 @@ CLASS_VALUES_CENTS = {
     "Dime": 10,
     "Quarter": 25,
 }
+MAX_DETECTION_SIDE = 2048
 
 
 @dataclass
@@ -69,7 +70,8 @@ class CoinCountingPipeline:
         checkpoint_path: str | Path = DEFAULT_COIN_CHECKPOINT,
         device: str | torch.device | None = None,
         detector: CoinDetector | None = None,
-        batch_size: int = 32,
+        batch_size: int = 8,
+        max_detection_side: int = MAX_DETECTION_SIDE,
     ) -> None:
         self.checkpoint_path = Path(checkpoint_path)
         if not self.checkpoint_path.is_file():
@@ -87,6 +89,7 @@ class CoinCountingPipeline:
         self.device = torch.device(device)
         self.detector = detector or CoinDetector(dataset_dir=PROJECT_ROOT / "dataset")
         self.batch_size = max(1, int(batch_size))
+        self.max_detection_side = max(512, int(max_detection_side))
 
         checkpoint = torch.load(
             self.checkpoint_path,
@@ -164,7 +167,37 @@ class CoinCountingPipeline:
         rgb_image = self._to_rgb_array(image)
         bgr_image = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2BGR)
 
-        detections = self.detector.detect(bgr_image)
+        original_height, original_width = bgr_image.shape[:2]
+        longest_side = max(original_height, original_width)
+        detection_scale = min(1.0, self.max_detection_side / longest_side)
+        if detection_scale < 1.0:
+            detection_image = cv2.resize(
+                bgr_image,
+                None,
+                fx=detection_scale,
+                fy=detection_scale,
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            detection_image = bgr_image
+
+        detections = self.detector.detect(detection_image)
+        if detection_scale < 1.0:
+            scale_x = original_width / detection_image.shape[1]
+            scale_y = original_height / detection_image.shape[0]
+            detections = [
+                Detection(
+                    box=(
+                        max(0, int(round(detection.box[0] * scale_x))),
+                        max(0, int(round(detection.box[1] * scale_y))),
+                        min(original_width, int(round(detection.box[2] * scale_x))),
+                        min(original_height, int(round(detection.box[3] * scale_y))),
+                    ),
+                    score=detection.score,
+                    pyramid_level=detection.pyramid_level,
+                )
+                for detection in detections
+            ]
         detections = self.detector.apply_filters(detections)
         crops = [
             bgr_image[d.box[1]:d.box[3], d.box[0]:d.box[2]]
