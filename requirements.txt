@@ -1,7 +1,7 @@
 streamlit>=1.40,<2
-numpy>=1.26,<3
+numpy>=1.26,<2
 Pillow>=10,<14
 pillow-heif>=0.18,<2
-opencv-python-headless>=4.10,<5
+opencv-python-headless>=4.10,<4.12
 torch>=2.2,<3
 torchvision>=0.17,<1
