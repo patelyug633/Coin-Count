@@ -50,6 +50,7 @@ class CoinCountResult:
     total_cents: int
     coins: list[CoinResult]
     annotated_image: np.ndarray
+    denomination_counts: dict[str, int]
 
     @property
     def total_usd(self) -> float:
@@ -173,12 +174,9 @@ class CoinCountingPipeline:
 
         annotated = bgr_image.copy()
         coin_results: list[CoinResult] = []
-        total_cents = 0
 
         for detection, (denomination, confidence) in zip(detections, classifications):
             value_cents = CLASS_VALUES_CENTS.get(denomination)
-            if value_cents is not None:
-                total_cents += value_cents
 
             x1, y1, x2, y2 = detection.box
             # OpenCV uses BGR: red for Unknown, green for valued coins.
@@ -200,8 +198,20 @@ class CoinCountingPipeline:
                 CoinResult(denomination, confidence, detection.box, value_cents)
             )
 
+        denomination_counts: dict[str, int] = {}
+        for coin in coin_results:
+            denomination_counts[coin.denomination] = (
+                denomination_counts.get(coin.denomination, 0) + 1
+            )
+        total_cents = sum(
+            count * CLASS_VALUES_CENTS[denomination]
+            for denomination, count in denomination_counts.items()
+            if denomination in CLASS_VALUES_CENTS
+        )
+
         return CoinCountResult(
             total_cents=total_cents,
             coins=coin_results,
             annotated_image=cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB),
+            denomination_counts=denomination_counts,
         )

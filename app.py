@@ -140,6 +140,8 @@ def render_results() -> None:
     summary = result["summary_text"]
     coins_detected = result["coins_detected"]
     unknown_count = result["unknown_count"]
+    denomination_counts = result["denomination_counts"]
+    denomination_totals_cents = result["denomination_totals_cents"]
     total_cost = result["total_cost"]
     metric_col1, metric_col2 = st.columns(2, gap="medium")
     metric_col1.metric("Total Value ($)", f"${total_cost:.2f}")
@@ -154,6 +156,19 @@ def render_results() -> None:
         st.write(f"**Image:** {st.session_state.get('upload_name', 'Uploaded image')}")
         st.write(f"**Coins found:** {coins_detected}")
         st.write(f"**Estimated value:** ${total_cost:.2f}")
+        st.write("**Denomination breakdown:**")
+        for denomination in ("Penny", "Nickel", "Dime", "Quarter", "Unknown"):
+            count = denomination_counts.get(denomination, 0)
+            if count:
+                subtotal_cents = denomination_totals_cents.get(denomination)
+                if subtotal_cents is None:
+                    st.write(f"- {denomination}: {count} (excluded from total)")
+                else:
+                    unit_cents = subtotal_cents // count
+                    st.write(
+                        f"- {denomination}: {count} × ${unit_cents / 100:.2f} "
+                        f"= ${subtotal_cents / 100:.2f}"
+                    )
         if unknown_count:
             st.write(f"**Unknown:** {unknown_count} (excluded from the total)")
         st.markdown("<div style='height:1rem'></div>", unsafe_allow_html=True)

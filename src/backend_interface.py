@@ -22,6 +22,12 @@ def process_coins(image: bytes) -> dict[str, Any]:
     result = get_pipeline().predict(image)
     coins_detected = len(result.coins)
     unknown_count = result.unknown_count
+    denomination_totals_cents: dict[str, int] = {}
+    for coin in result.coins:
+        if coin.value_cents is not None:
+            denomination_totals_cents[coin.denomination] = (
+                denomination_totals_cents.get(coin.denomination, 0) + coin.value_cents
+            )
     summary_text = f"Detected {coins_detected} coins"
     if unknown_count:
         summary_text += (
@@ -33,5 +39,7 @@ def process_coins(image: bytes) -> dict[str, Any]:
         "total_cost": result.total_usd,
         "coins_detected": coins_detected,
         "unknown_count": unknown_count,
+        "denomination_counts": result.denomination_counts,
+        "denomination_totals_cents": denomination_totals_cents,
         "annotated_image": result.annotated_image,
     }
