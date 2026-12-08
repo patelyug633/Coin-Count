@@ -119,4 +119,4 @@ def img_py(image, confidence=0.10, duplicate_iou=0.5):
 
     return unique
 
-img_py("../dataset/Coins.jpg")
+img_py("coins1.jpg")

@@ -463,7 +463,7 @@ class CoinDetector:
         return final_index
 
     def process_folder(self, folder: str | Path, start_index: int = 0) -> int:
-        """Process all JPG/JPEG images directly inside one folder."""
+        """Process supported image files directly inside one folder."""
         folder = Path(folder)
         if not folder.is_dir():
             print(f"Not a folder: {folder}")
@@ -471,7 +471,9 @@ class CoinDetector:
 
         index = max(0, start_index)
         for image_path in sorted(folder.iterdir()):
-            if image_path.is_file() and image_path.suffix.lower() in {".jpg", ".jpeg"}:
+            if image_path.is_file() and image_path.suffix.lower() in {
+                ".jpg", ".jpeg", ".png", ".bmp", ".webp"
+            }:
                 index = self.process_image(image_path, index)
         return index
 
@@ -484,7 +486,9 @@ class CoinDetector:
         # Support both a folder containing images and the original layout of
         # an input root containing one subfolder per coin set.
         direct_images = any(
-            item.is_file() and item.suffix.lower() in {".jpg", ".jpeg"}
+            item.is_file() and item.suffix.lower() in {
+                ".jpg", ".jpeg", ".png", ".bmp", ".webp"
+            }
             for item in self.input_dir.iterdir()
         )
         if direct_images:

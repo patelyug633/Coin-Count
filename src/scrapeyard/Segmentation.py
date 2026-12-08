@@ -252,23 +252,23 @@ def Img_py(l, root = "../dataset/unprocessed/penny/IMG_8672.jpg", k = -1):
         if level < 5:
             pyr = cv2.pyrDown(pyr)
 
-    cv2.imwrite(f"origin/{root.parent.name}/result{l}.jpg", img)
+    cv2.imwrite(f"result{l}.jpg", img)
 
     print(f"\nTotal detections: {k}")
 
     return k
                 
                 
-root = Path("../dataset/unprocessed")
-l = 0
-for subfolder in root.iterdir():
-    if not subfolder.is_dir():
-        continue
-    k = -1
-    for f in subfolder.iterdir():
-        if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg"):
-            k = Img_py(l, f, k)
-            l += 1
+root = Path("coins.jpg")
+k = Img_py(0, root)
+# l = 0
+# for subfolder in root.iterdir():
+#     if not subfolder.is_dir():
+#         continue
+#     k = -1
+#     for f in subfolder.iterdir():
+#         if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg"):
+
     
 
 
